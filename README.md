@@ -30,21 +30,21 @@ Handing this to an LLM directly doesn't solve it either: a plain prompt-and-pars
 
 ```mermaid
 flowchart TD
-    A["Client\n(web form or POST /api/route)"] --> B["route_ticket(message)\napp/router.py"]
+    A["Client<br/>(web form or POST /api/route)"] --> B["route_ticket(message)<br/>app/router.py"]
     B --> C{"MOCK_MODE=1?"}
-    C -- yes --> D["_mock_classify()\nkeyword rules"]
-    C -- no --> E["OpenAI Chat Completions\nresponse_format=json_schema, strict"]
-    E --> F["json.loads +\njsonschema.validate +\nrequired-field check"]
-    F -- valid --> G["classification dict\nis_fallback=False"]
+    C -- yes --> D["_mock_classify()<br/>keyword rules"]
+    C -- no --> E["OpenAI Chat Completions<br/>response_format=json_schema, strict"]
+    E --> F["json.loads +<br/>jsonschema.validate +<br/>required-field check"]
+    F -- valid --> G["classification dict<br/>is_fallback=False"]
     F -- invalid / API error --> H{"attempt < 3?"}
     H -- yes --> I["sleep(backoff), retry"] --> E
-    H -- no --> J["FALLBACK_RESPONSE\nis_fallback=True"]
+    H -- no --> J["FALLBACK_RESPONSE<br/>is_fallback=True"]
     D --> G
     G --> K["web.py: _route_and_persist()"]
     J --> K
-    K --> L{"is_fallback OR\nassigned_team == 'None'?"}
-    L -- no --> M["uuid4() ticket_id\nINSERT into tickets (Postgres)"]
-    L -- yes --> N["ticket_id = null\nnot persisted"]
+    K --> L{"is_fallback OR<br/>assigned_team == 'None'?"}
+    L -- no --> M["uuid4() ticket_id<br/>INSERT into tickets (Postgres)"]
+    L -- yes --> N["ticket_id = null<br/>not persisted"]
     M --> O["JSON / HTML response"]
     N --> O
 ```
@@ -54,6 +54,27 @@ flowchart TD
 One exception to this diagram: on the HTML form (`POST /`) only, a blank/whitespace-only message never reaches `route_ticket()` at all — `app/web.py` intercepts it first and renders an inline error. `POST /api/route` has no such guard; it always calls `route_ticket()`, so empty input there still flows through the diagram above and returns the structured fallback.
 
 `POST /run-demo` also bypasses the persistence branch entirely: it calls `route_ticket()` directly for each selected demo ticket (same as `scripts/run_batch.py`) and renders the results as a table, without ever touching Postgres.
+
+## Routing Taxonomy
+
+`app/schema.py` is the single source of truth: 8 categories, 3 priorities, and 8 teams, all enforced as enums in the JSON schema so the model cannot emit anything outside them.
+
+| Category | Typically routed to | What it covers |
+|---|---|---|
+| `Frontend Issue` | `Frontend Team` | UI-visible problems: buttons, page loading, layout, forms, navigation, client-side validation, browser-specific and rendering issues. |
+| `Backend Issue` | `Backend Team` | Servers, APIs, databases, authentication services, timeouts, failed requests, 5xx errors, data retrieval/storage failures, business logic. |
+| `Bug Report` | `Tier1 Support` | A reproducible defect where there isn't enough information to tell whether it's a frontend or a backend problem. |
+| `Billing & Payments` | `Billing Team` | Charges, invoices, refunds, subscription and payment problems. |
+| `Account Access` | `Account & Security Team` | Login, password reset, locked/suspended accounts, permissions, suspected security issues. |
+| `Feature Request` | `Product Team` | User wants new or changed functionality; nothing is broken. |
+| `General Inquiry` | `Customer Success` | Questions, how-to and information requests with no problem to fix. |
+| `Unclassified` | `Tier1 Support` *or* `None` | Too vague to route confidently (→ `Tier1 Support`), or not a support request at all (→ `None`, never persisted). |
+
+Category and team are two independent enum fields, so the middle column is the routing guidance in the system prompt rather than a hardcoded mapping.
+
+**`Bug Report` is a last resort, not the default for defects.** A defect that clearly belongs to the user interface is classified `Frontend Issue`; one that clearly belongs to APIs, servers, databases, authentication services or backend processing is `Backend Issue`. `Bug Report` is used only when the message doesn't reveal which side it's on.
+
+Priorities are `High` / `Medium` / `Low`, assigned from described business impact and urgency only — never from tone. See the rubric in `app/schema.py`.
 
 ## Tech Stack
 
@@ -88,7 +109,7 @@ One exception to this diagram: on the HTML form (`POST /`) only, a blank/whitesp
 
 | Technology | Role |
 |---|---|
-| pytest | Test suite; LLM calls mocked via `monkeypatch` at the `_call_llm` boundary |
+| pytest | Test suite; LLM calls mocked via `monkeypatch` at the `_call_llm` boundary. Dev-only — not in `requirements.txt`, install separately |
 | argparse | CLI for `scripts/run_batch.py` and `scripts/compare_times.py` |
 | csv / statistics (stdlib) | Manual-vs-AI timing comparison |
 
@@ -197,11 +218,14 @@ Routes through `_mock_classify()` (keyword-based) instead of OpenAI — for deve
 
 **Tests**
 
+`pytest` is a dev-only dependency and is not listed in `requirements.txt`, so install it separately:
+
 ```bash
+pip install pytest
 pytest tests/ -v
 ```
 
-Covers empty input, mock-mode short input, malformed/incomplete LLM JSON (fallback path), and a well-formed response passing through — the LLM call is mocked in every case, so no API key is needed to run the suite.
+Six tests: empty input, mock-mode short input, mock-mode billing-keyword routing, malformed LLM JSON, an LLM response missing a required field, and a well-formed response passing through — the LLM call is mocked in every case, so no API key is needed to run the suite.
 
 ## API Endpoints
 
@@ -274,8 +298,8 @@ The routing system explicitly handles several non-ideal customer inputs to impro
 | Empty ticket (`/api/route`) | Returns `Unclassified`, assigns `Tier1 Support`, and requests additional information. |
 | Greeting or casual conversation | Marks the request as out-of-scope, assigns no team, and does not persist the ticket. |
 | Very short ticket (e.g. "Login") | Avoids guessing, requests clarification, and routes to Tier1 Support. |
-| Brief but severe report (e.g. "my system is hacked") | Still routed as `priority: "High"` — missing detail doesn't downgrade a security/outage report. |
-| Angry or emotional language | Determines priority from business impact rather than tone. |
+| Brief but severe report (e.g. "my system is hacked") | Still routed as `priority: "High"` — missing detail doesn't downgrade a security/outage report. A vague message that names a real problem always gets a real team (`Tier1 Support` if nothing more specific fits), never `assigned_team: "None"`. |
+| Angry or emotional language | Determines priority from business impact rather than tone. A rant that states a real fact ("nothing works", days without a reply) stays in scope with a real team — venting is not the same as having no support content, so it is never sent through the out-of-scope guardrail. |
 | Multiple issues in one ticket | Returns a single category while mentioning additional issues in the reasoning. |
 | Gibberish or invalid input | Returns `Unclassified`, assigns no team, and requests a valid support request. |
 | Invalid model response | Retries automatically before returning a deterministic fallback response. |
