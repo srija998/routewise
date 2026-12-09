@@ -1,6 +1,36 @@
-# Smart Ticket Router
+# RouteWise
+
+**AI-powered support ticket triage that never loses a ticket.**
+
+![Python](https://img.shields.io/badge/Python-3.9+-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white)
+![OpenAI](https://img.shields.io/badge/OpenAI-Structured%20Outputs-412991?logo=openai&logoColor=white)
+![pytest](https://img.shields.io/badge/tests-pytest-0A9EDC?logo=pytest&logoColor=white)
 
 A FastAPI service that classifies raw customer support messages into a fixed routing taxonomy — category, priority, assigned team, and a one-sentence justification — using the OpenAI API's structured output mode. Tickets that are successfully classified and assigned to a real team are persisted to PostgreSQL with a generated ticket ID; everything else (gibberish, off-topic chat, failed classification) is returned to the caller but never written to the database.
+
+<!-- Screenshot: add a capture of the web UI here, e.g. ![RouteWise UI](docs/screenshot.png) -->
+
+### Highlights
+
+- 🎯 **Schema-locked output** — the model can only answer with categories, priorities and teams from a fixed enum
+- 🛡️ **Never loses a ticket** — re-validation, 3 retries, then a deterministic fallback instead of an exception
+- ⚖️ **Priority from impact, not tone** — an ALL-CAPS rant doesn't outrank a quiet outage report
+- 🚫 **Out-of-scope detection** — greetings, jokes and gibberish are recognised and never stored
+- ⏱️ **Manual vs AI timing** — tooling to measure the speedup over hand-triage
+
+## Quick Start
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env          # add your OPENAI_API_KEY (or set MOCK_MODE=1)
+createdb routewise            # needs a local PostgreSQL server
+uvicorn app.web:app --reload  # open http://127.0.0.1:8000
+```
+
+Full setup details are in [Installation](#installation) below.
 
 ## Problem Statement
 
@@ -21,7 +51,7 @@ Handing this to an LLM directly doesn't solve it either: a plain prompt-and-pars
 - **Offline dev mode** — `MOCK_MODE=1` swaps the OpenAI call for a deterministic keyword classifier, for developing/testing the form and running the test suite without an API key or cost.
 - **Batch timing tooling** — `scripts/run_batch.py` routes a JSON file of tickets and records per-ticket timing; `scripts/compare_times.py` joins that against hand-timed manual routing to produce a manual-vs-AI speedup table.
 - **Clarification-aware routing** — Instead of guessing when a ticket is incomplete or ambiguous, the system explicitly indicates that additional information is required before confident routing.
-- **Vagueness isn't the same as low severity** — a short message can still describe a security breach, outage, or data loss; the system prompt carves out an explicit exception so these get `priority: "High"` per the rubric instead of being downgraded just because detail is missing.
+- **Vagueness isn't the same as low severity** — a short message can still describe a security breach, outage, or data loss; the system prompt carves out an explicit exception so these get `priority: "High"` per the priority rubric instead of being downgraded just because detail is missing.
 - **Empty-ticket guard on the web form** — submitting a blank or whitespace-only message shows an inline "please enter a ticket" error instead of a routing result; `route_ticket()` itself still returns a structured fallback for empty input (used by `/api/route`, the batch script, and the test suite).
 - **Manual-vs-AI comparison in the web UI** — the result view shows the AI's elapsed time next to a static "manual routing takes 3-5 minutes" line, alongside the more rigorous batch comparison tooling below.
 - **In-browser demo batch runner** — a sidebar lists all 20 tickets from `data/sample_tickets.json` with checkboxes; selecting a subset and clicking "Run Selected" (`POST /run-demo`) routes them through `route_ticket()` and renders a results table (category/priority/team/seconds), without persisting to Postgres.
@@ -123,7 +153,7 @@ app/
   web.py                 FastAPI routes, persistence decision
   templates/index.html  server-rendered form + result view
 data/
-  sample_tickets.json          20 demo tickets, incl. required edge cases
+  sample_tickets.json          20 demo tickets, incl. key edge cases
   manual_timing_template.csv   hand-filled stopwatch times for the speedup comparison
 scripts/
   run_batch.py         batch-routes a ticket file, records timing, writes results JSON
@@ -137,7 +167,7 @@ Notes on a few non-obvious details:
 - `app/schema.py` is the single source of truth for the taxonomy (`CATEGORIES`, `PRIORITIES`, `TEAMS`); changing what the model can output means changing this file.
 - `app/router.py` has no FastAPI or database dependency, so `route_ticket()` is callable unchanged from the web app, the batch script, or a test.
 - `app/db.py`'s `init_db()` runs on FastAPI startup (creates the table if missing); `get_db()` is the per-request session dependency.
-- `data/sample_tickets.json`'s 20 tickets include the 3 required edge cases (angry tone, vague message, multi-category) plus 5 tagged with an expected severity for spot-checking the model's priority calls. It's loaded twice: once by `scripts/run_batch.py`, once by `app/web.py` at startup for the demo-ticket sidebar.
+- `data/sample_tickets.json`'s 20 tickets include 3 core edge cases (angry tone, vague message, multi-category) plus 5 tagged with an expected severity for spot-checking the model's priority calls. It's loaded twice: once by `scripts/run_batch.py`, once by `app/web.py` at startup for the demo-ticket sidebar.
 - `scripts/compare_times.py` reads `run_batch.py`'s output plus a manually-filled CSV of stopwatch times to produce `results/comparison.md`.
 
 ## Installation
@@ -156,7 +186,7 @@ Requires Python 3.9+ and an OpenAI API key with access to a model that supports 
 **Database setup** — requires a running PostgreSQL server. On macOS, [Postgres.app](https://postgresapp.com/) is the fastest way to get one locally: install it, click **Initialize**, then:
 
 ```bash
-createdb ticket_router
+createdb routewise
 ```
 
 The `tickets` table itself is created automatically on app startup (`init_db()` in `app/db.py`) — there's no separate migration step.
@@ -170,13 +200,13 @@ Copy `.env.example` to `.env` and fill in:
 | `OPENAI_API_KEY` | — | Required unless `MOCK_MODE=1`. |
 | `OPENAI_MODEL` | `gpt-4o-mini` | Any OpenAI model that supports Structured Outputs. |
 | `MOCK_MODE` | `0` | Set to `1` to route through a deterministic keyword classifier instead of calling OpenAI (offline dev/testing only). |
-| `DATABASE_URL` | `postgresql://postgres:postgres@localhost:5432/ticket_router` | SQLAlchemy connection string for the `tickets` table. |
+| `DATABASE_URL` | `postgresql://postgres:postgres@localhost:5432/routewise` | SQLAlchemy connection string for the `tickets` table. |
 
 ```
 OPENAI_API_KEY=sk-your-key-here
 OPENAI_MODEL=gpt-4o-mini
 MOCK_MODE=0
-DATABASE_URL=postgresql://<your-username>@localhost:5432/ticket_router
+DATABASE_URL=postgresql://<your-username>@localhost:5432/routewise
 ```
 
 ## Running the Project
@@ -335,4 +365,4 @@ The routing system explicitly handles several non-ideal customer inputs to impro
 
 ## License
 
-No license file is included in this repository. All rights are reserved by the author; the code is shared for review purposes.
+No license file is included in this repository. All rights are reserved by the author; the code is shared for portfolio and review purposes.
